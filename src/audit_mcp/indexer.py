@@ -43,6 +43,11 @@ class IndexEntry:
     semble_finished_at: float = 0.0
     summary: dict[str, Any] = field(default_factory=dict)
     preanalysis: dict[str, Any] = field(default_factory=dict)
+    # Wall-clock time of the last get_engine / get_gpu_engine /
+    # get_semble_index hit. Updated under the manager lock. Drives the
+    # idle-eviction sweep so cold indexes free their float32 / pickle
+    # state without waiting for the load count to cross max_loaded.
+    last_accessed_at: float = 0.0
 
 
 class IndexManager:
@@ -193,6 +198,10 @@ class IndexManager:
             if entry is None or entry.status != "ready":
                 return None
             if entry.gpu_engine is not None:
+                # Warm hit — record access so the idle sweep doesn't
+                # evict an actively-queried gpu_engine just because the
+                # CPU engine path hasn't been touched recently.
+                self._touch_locked(index_id)
                 return entry.gpu_engine
             cpu_engine = entry.engine
         if cpu_engine is None:
@@ -206,6 +215,8 @@ class IndexManager:
             entry_again = self._indexes.get(index_id)
             if entry_again is not None:
                 entry_again.gpu_engine = gpu_engine
+                self._touch_locked(index_id)
+                self._maybe_evict_locked()
         return gpu_engine
 
     def list_indexes(self) -> list[dict[str, Any]]:
@@ -352,24 +363,88 @@ class IndexManager:
     # ------------------------------------------------------------------
 
     def _touch_locked(self, index_id: str) -> None:
-        """Move *index_id* to most-recently-used (must hold _lock). O(1)."""
+        """Mark *index_id* as most-recently-used (must hold _lock). O(1).
+
+        Records both the LRU position (for count-based eviction) and
+        wall-clock time (for idle-based eviction)."""
         self._access_order.pop(index_id, None)
         self._access_order[index_id] = None
+        entry = self._indexes.get(index_id)
+        if entry is not None:
+            entry.last_accessed_at = time.time()
+    # Idle threshold — drop everything held by an index that has not
+    # been hit for this long, regardless of the LRU count budget.
+    # Picks up the cold-tail of indexes the operator loaded once for
+    # a survey and never touched again. Configurable via env so prod
+    # ops can tune without code changes.
+    _IDLE_EVICT_SECONDS: float = float(
+        os.environ.get("AUDIT_MCP_IDLE_EVICT_SECONDS", "1800"),  # 30 min
+    )
+
+    def _evict_index_locked(self, victim_id: str, reason: str) -> bool:
+        """Drop every heavy field on an index entry. Caller holds _lock.
+
+        Returns True when something was actually freed. Mirrors the
+        engine-only eviction from prior versions but also clears
+        ``gpu_engine`` (CSR + CuPy state, sometimes 100+ MiB), the
+        ``semble_index`` (pickle-cached embeddings + BM25 postings),
+        and the ``preanalysis`` dict (which holds the LazyPreanalysis's
+        growing ``_blast_cache`` and other memoized computations).
+        Without clearing those three the count-only eviction left
+        ~70-80% of the per-index resident set behind.
+        """
+        victim = self._indexes.get(victim_id)
+        if victim is None:
+            return False
+        freed_any = False
+        if victim.engine is not None:
+            victim.engine = None
+            freed_any = True
+        if victim.gpu_engine is not None:
+            victim.gpu_engine = None
+            freed_any = True
+        if victim.semble_index is not None:
+            victim.semble_index = None
+            # Re-arm semble status so a subsequent access triggers a
+            # rebuild instead of returning the stale pointer.
+            victim.semble_status = "pending"
+            freed_any = True
+        if victim.preanalysis:
+            victim.preanalysis = {}
+            freed_any = True
+        if freed_any:
+            self._eviction_count += 1
+            self._access_order.pop(victim_id, None)
+            _log.info(
+                "evicted index %s (reason=%s, loaded_before=%d, budget=%d)",
+                victim_id, reason,
+                sum(1 for e in self._indexes.values() if e.engine is not None) + 1,
+                self._max_loaded,
+            )
+        return freed_any
 
     def _maybe_evict_locked(self) -> None:
-        """Evict LRU engines until loaded count <= budget (must hold _lock)."""
+        """Evict by both axes — LRU count cap, then idle-time sweep.
+
+        Two-phase: first drop oldest entries until loaded <= budget,
+        then sweep anything that has not been accessed within the idle
+        threshold even if budget isn't full. Caller holds _lock.
+        """
         loaded_count = sum(1 for e in self._indexes.values() if e.engine is not None)
         while loaded_count > self._max_loaded and self._access_order:
-            victim_id, _ = self._access_order.popitem(last=False)  # pop oldest
-            victim = self._indexes.get(victim_id)
-            if victim is not None and victim.engine is not None:
-                _log.info(
-                    "evicting engine %s (loaded=%d, budget=%d)",
-                    victim_id, loaded_count, self._max_loaded,
-                )
-                victim.engine = None
-                self._eviction_count += 1
+            victim_id, _ = self._access_order.popitem(last=False)
+            if self._evict_index_locked(victim_id, "lru_overflow"):
                 loaded_count -= 1
+        # Idle-time sweep — drop cold tail regardless of budget.
+        now = time.time()
+        threshold = self._IDLE_EVICT_SECONDS
+        # Snapshot ids so we don't mutate _indexes while iterating.
+        for vid, entry in list(self._indexes.items()):
+            if entry.engine is None and entry.gpu_engine is None and not entry.preanalysis:
+                continue
+            last = entry.last_accessed_at or entry.finished_at or 0.0
+            if last > 0 and (now - last) > threshold:
+                self._evict_index_locked(vid, "idle_threshold")
 
     def memory_stats(self) -> dict[str, Any]:
         """Return engine loading stats for the memory_usage tool."""

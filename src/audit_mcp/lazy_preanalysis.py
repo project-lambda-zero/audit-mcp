@@ -97,11 +97,44 @@ class LazyPreanalysis:
                 cand_names.append(name)
                 cand_complexity[name] = getattr(node, "cyclomatic_complexity", 0) or 0
 
-        # Batched computation when GPU engine is available
+        # Chunk-batched computation when GPU engine is available.
+        # Without chunking we allocate a single (N_functions, len(cand_names))
+        # float32 frontier matrix — for a 274k-function index with 150
+        # candidates that's ~161 MiB of contiguous heap, and worse for
+        # larger n. Long-running Python heaps fragment; even a 67 MiB
+        # contiguous slab can fail to allocate. Chunk=64 matches the
+        # deep_audit convention and caps peak allocation at
+        # ~N_functions × 64 × 4 bytes per chunk.
         if self._gpu_engine is not None and cand_names:
-            batch = self._gpu_engine.blast_radius_batch(cand_names, max_depth=20)
-            for name, radius in batch.items():
-                self._blast_cache[name] = radius
+            _free_pool = None
+            try:  # noqa: SIM105
+                import cupy as _cp
+                _free_pool = _cp.get_default_memory_pool().free_all_blocks
+            except ImportError:
+                pass
+            chunk_size = 64
+            i = 0
+            while i < len(cand_names):
+                chunk = cand_names[i:i + chunk_size]
+                try:
+                    batch = self._gpu_engine.blast_radius_batch(
+                        chunk, max_depth=20,
+                    )
+                except (RuntimeError, MemoryError):
+                    # Retry with half-size chunk before giving up — a
+                    # smaller slab often fits where a 67 MiB one didn't.
+                    # Mirrors deep_audit's break-on-MemoryError but with
+                    # one rescue attempt so a single tight allocation
+                    # doesn't strand the whole rest of the candidate list.
+                    if chunk_size > 8:
+                        chunk_size = chunk_size // 2
+                        continue
+                    break
+                for name, radius in batch.items():
+                    self._blast_cache[name] = radius
+                if _free_pool is not None:
+                    _free_pool()
+                i += len(chunk)
         else:
             # Serial fallback — each call hits the per-name cache
             for name in cand_names:
