@@ -344,10 +344,11 @@ class IndexManager:
                         )
         recovered = sum(1 for e in self._indexes.values() if e.status == "ready")
         if recovered:
-            _log.info("recovered %d ready indexes from durable store", recovered)
-            for entry in list(self._indexes.values()):
-                if entry.status == "ready":
-                    self._launch_semble_build(entry.index_id)
+            _log.info(
+                "recovered %d ready indexes from durable store "
+                "(semble builds are lazy -- loaded on first request)",
+                recovered,
+            )
 
     def close_index(self, index_id: str) -> bool:
         """Release in-memory engine, keep persistent data."""
@@ -517,8 +518,11 @@ class IndexManager:
         """Return the cached semble.SembleIndex for ``index_id``, or
         None if the background build hasn't completed yet.
 
-        Build is launched automatically when index_codebase finishes
-        (or at startup for recovered indexes). Callers should NOT
+        Build is launched automatically when index_codebase finishes,
+        or lazily on the first request for a recovered index (it is
+        NOT eager-loaded at startup for every recovered index, which
+        used to balloon resident memory to the sum of all indexes).
+        Callers should NOT
         wait — they should check ``semble_status_for(index_id)`` and
         either retry later or fall back to a non-semble code path.
         Previously this method blocked inline for 5-30 min on cold
@@ -528,7 +532,17 @@ class IndexManager:
             entry = self._indexes.get(index_id)
             if entry is None:
                 return None
-            return entry.semble_index  # None when not ready
+            sidx = entry.semble_index
+            status = entry.semble_status
+        # Lazy load on first request: launch the build if it has never
+        # started for this index. _launch_semble_build takes the manager
+        # lock itself and is idempotent, so it MUST be called outside the
+        # lock above (self._lock is a non-reentrant threading.Lock).
+        # Returning the current (None) handle keeps the established
+        # contract -- callers poll semble_status_for() and retry.
+        if sidx is None and status == "pending":
+            self._launch_semble_build(index_id)
+        return sidx  # None when not ready yet
 
     def semble_status_for(self, index_id: str) -> dict[str, Any]:
         """Return ``{status, started_at, finished_at, elapsed_s, error}``
