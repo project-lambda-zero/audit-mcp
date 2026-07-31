@@ -317,23 +317,40 @@ def _direct_neighbors_via_raw_edges(
     return [_node_to_dict(nid) for nid in found_ids]
 
 
-def bounded_callers(engine: Any, name: str, bounds: QueryBounds, gpu_engine: Any = None) -> BoundedResult:
-    """Direct callers of *name*, with hub filtering and paging."""
+def bounded_callers(
+    engine: Any, name: str, bounds: QueryBounds, gpu_engine: Any = None,
+    include_virtual: bool = True,
+) -> BoundedResult:
+    """Direct callers of *name*, with hub filtering and paging.
+
+    ``include_virtual`` (default True) also returns callers whose only call
+    to *name* is an unresolved receiver-method call (interface / DI
+    dispatch), matched by trailing method name. Only the GPU engine
+    supports it; the raw-edge fallback ignores the flag.
+    """
     bounds = clamp_bounds(bounds)
     hubs = hub_set(engine, bounds.hub_threshold) if bounds.exclude_hubs else frozenset()
     if gpu_engine is not None:
-        callers = gpu_engine.callers_of(name)
+        callers = gpu_engine.callers_of(name, include_virtual=include_virtual)
     else:
         callers = _direct_neighbors_via_raw_edges(engine, name, "callers")
     return _filter_and_page(callers, bounds, hubs)
 
 
-def bounded_callees(engine: Any, name: str, bounds: QueryBounds, gpu_engine: Any = None) -> BoundedResult:
-    """Direct callees of *name*, with hub filtering and paging."""
+def bounded_callees(
+    engine: Any, name: str, bounds: QueryBounds, gpu_engine: Any = None,
+    include_virtual: bool = True,
+) -> BoundedResult:
+    """Direct callees of *name*, with hub filtering and paging.
+
+    ``include_virtual`` (default True) also resolves *name*'s unresolved
+    receiver-method calls to every real method node with the matching
+    trailing name. Only the GPU engine supports it.
+    """
     bounds = clamp_bounds(bounds)
     hubs = hub_set(engine, bounds.hub_threshold) if bounds.exclude_hubs else frozenset()
     if gpu_engine is not None:
-        callees = gpu_engine.callees_of(name)
+        callees = gpu_engine.callees_of(name, include_virtual=include_virtual)
     else:
         callees = _direct_neighbors_via_raw_edges(engine, name, "callees")
     return _filter_and_page(callees, bounds, hubs)

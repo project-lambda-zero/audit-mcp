@@ -1,0 +1,139 @@
+"""Name-based virtual-call resolution in ``from_trailmark`` / ``GpuGraphEngine``.
+
+Obfuscated Kotlin / jadx (and any interface- or DI-dispatched code) leaves a
+call like ``this.checker.mo69185a`` unresolved: the parser cannot bind the
+receiver's declared type, so the edge target is the raw receiver expression,
+not the concrete or interface method node. The resolved call graph then shows
+that method as having zero callers even when it is called.
+
+These tests verify ``callers_of(name, include_virtual=True)`` surfaces such
+callers by trailing method name, that resolved calls and bare-name ambiguity
+are handled, and that ``include_virtual=False`` preserves the old
+resolved-only behavior.
+"""
+from __future__ import annotations
+
+from audit_mcp.gpu_graph import _trailing_method_name, from_trailmark
+
+
+class _Kind:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+
+class _Unit:
+    def __init__(self, nid: str, name: str, kind: str = "method") -> None:
+        self.id = nid
+        self.name = name
+        self.kind = _Kind(kind)
+        self.location = None
+        self.parameters = ()
+        self.return_type = None
+        self.exception_types = ()
+        self.cyclomatic_complexity = 1
+        self.branches = ()
+        self.docstring = None
+
+
+class _Edge:
+    def __init__(self, source_id: str, target_id: str, kind: str = "calls") -> None:
+        self.source_id = source_id
+        self.target_id = target_id
+        self.kind = _Kind(kind)
+        self.confidence = _Kind("inferred")
+
+
+class _Graph:
+    def __init__(self, nodes: list[_Unit], edges: list[_Edge]) -> None:
+        self.nodes = {n.id: n for n in nodes}
+        self.edges = edges
+
+
+class _Store:
+    def __init__(self, graph: _Graph) -> None:
+        self._graph = graph
+
+
+class _Engine:
+    def __init__(self, graph: _Graph) -> None:
+        self._store = _Store(graph)
+
+
+def _engine(nodes: list[_Unit], edges: list[_Edge]) -> _Engine:
+    return _Engine(_Graph(nodes, edges))
+
+
+def test_trailing_method_name() -> None:
+    assert _trailing_method_name("this.checker.mo69185a") == "mo69185a"
+    assert (
+        _trailing_method_name("context.getPackageManager().getPackageInfo")
+        == "getPackageInfo"
+    )
+    assert _trailing_method_name("Base64.decode") == "decode"
+    assert _trailing_method_name("bare") == "bare"
+
+
+def test_virtual_caller_resolves_interface_dispatch() -> None:
+    # Impl + Iface both declare foo (obfuscated names collide on the bare
+    # name). Caller.bar calls it through an unresolved receiver expression.
+    nodes = [
+        _Unit("Impl:Impl.foo", "foo"),
+        _Unit("Iface:Iface.foo", "foo"),
+        _Unit("Caller:Caller.bar", "bar"),
+    ]
+    edges = [_Edge("Caller:Caller.bar", "this.dep.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    # Resolved-only: nothing references foo as a real node.
+    assert gpu.callers_of("foo", include_virtual=False) == []
+    # Virtual: the unresolved this.dep.foo call surfaces Caller.bar, tagged.
+    virt = gpu.callers_of("foo", include_virtual=True)
+    assert {d["id"] for d in virt} == {"Caller:Caller.bar"}
+    assert virt[0]["resolution"] == "virtual:name-match"
+    assert virt[0]["confidence"] == "inferred"
+
+
+def test_resolved_call_still_found_without_virtual() -> None:
+    nodes = [_Unit("A:A.foo", "foo"), _Unit("B:B.bar", "bar")]
+    edges = [_Edge("B:B.bar", "A:A.foo")]  # resolved: target is a real node
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    assert {d["id"] for d in gpu.callers_of("foo", include_virtual=False)} == {
+        "B:B.bar",
+    }
+
+
+def test_callees_virtual_resolves_to_all_impls() -> None:
+    nodes = [
+        _Unit("Impl:Impl.foo", "foo"),
+        _Unit("Iface:Iface.foo", "foo"),
+        _Unit("Caller:Caller.bar", "bar"),
+    ]
+    edges = [_Edge("Caller:Caller.bar", "this.dep.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    # Virtual resolution surfaces every real method node named foo.
+    virt_ids = {d["id"] for d in gpu.callees_of("bar", include_virtual=True)}
+    assert {"Impl:Impl.foo", "Iface:Iface.foo"} <= virt_ids
+    # Resolved-only sees just the unresolved receiver expression (a phantom
+    # node), never the concrete/interface method.
+    resolved_ids = {d["id"] for d in gpu.callees_of("bar", include_virtual=False)}
+    assert resolved_ids == {"this.dep.foo"}
+    assert "Impl:Impl.foo" not in resolved_ids
+
+
+def test_bare_name_ambiguity_unions_all_nodes() -> None:
+    # Two distinct real methods share the bare name foo; a resolved caller of
+    # each must both be found (a last-wins name map would drop one).
+    nodes = [
+        _Unit("A:A.foo", "foo"),
+        _Unit("B:B.foo", "foo"),
+        _Unit("C:C.x", "x"),
+        _Unit("D:D.y", "y"),
+    ]
+    edges = [_Edge("C:C.x", "A:A.foo"), _Edge("D:D.y", "B:B.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    assert {d["id"] for d in gpu.callers_of("foo", include_virtual=False)} == {
+        "C:C.x", "D:D.y",
+    }

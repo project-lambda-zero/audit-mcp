@@ -349,16 +349,27 @@ def callers_of(
     limit: int = 100,
     offset: int = 0,
     exclude_hubs: bool = True,
+    include_virtual: bool = True,
 ) -> dict[str, Any]:
     """Return direct callers of ``name``.
 
     High-in-degree functions (logging, utility) are excluded by default.
-    Set ``exclude_hubs=False`` to include all callers."""
+    Set ``exclude_hubs=False`` to include all callers.
+
+    ``include_virtual`` (default True) also returns callers whose only call
+    to ``name`` is an unresolved receiver-method call -- interface or
+    dependency-injection dispatch (e.g. ``this.checker.mo69185a``) that the
+    parser cannot bind to a concrete node. These are matched by trailing
+    method name and tagged ``resolution="virtual:name-match"``. Set
+    ``include_virtual=False`` for only statically-resolved callers."""
     engine, err = _require_engine(index_id)
     if err is not None:
         return err
     bounds = QueryBounds(limit=limit, offset=offset, exclude_hubs=exclude_hubs)
-    result = bounded_callers(engine, name, bounds, gpu_engine=_gpu(index_id))
+    result = bounded_callers(
+        engine, name, bounds, gpu_engine=_gpu(index_id),
+        include_virtual=include_virtual,
+    )
     return _bounded_envelope(result, "callers")
 
 
@@ -368,13 +379,22 @@ def callees_of(
     name: str,
     limit: int = 100,
     offset: int = 0,
+    include_virtual: bool = True,
 ) -> dict[str, Any]:
-    """Return direct callees of ``name``."""
+    """Return direct callees of ``name``.
+
+    ``include_virtual`` (default True) also resolves ``name``'s unresolved
+    receiver-method calls (interface / DI dispatch) to every real method
+    node with the matching trailing name, tagged
+    ``resolution="virtual:name-match"``."""
     engine, err = _require_engine(index_id)
     if err is not None:
         return err
     bounds = QueryBounds(limit=limit, offset=offset, exclude_hubs=False)
-    result = bounded_callees(engine, name, bounds, gpu_engine=_gpu(index_id))
+    result = bounded_callees(
+        engine, name, bounds, gpu_engine=_gpu(index_id),
+        include_virtual=include_virtual,
+    )
     return _bounded_envelope(result, "callees")
 
 
