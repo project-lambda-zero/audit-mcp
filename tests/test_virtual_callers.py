@@ -122,6 +122,39 @@ def test_callees_virtual_resolves_to_all_impls() -> None:
     assert "Impl:Impl.foo" not in resolved_ids
 
 
+def test_source_call_sites_finds_parser_dropped_call(tmp_path, monkeypatch) -> None:
+    """The textual fallback finds a call the parser would drop entirely --
+    a qualified-this receiver in a nested class -- and tags it uncertain.
+    """
+    from types import SimpleNamespace
+
+    import audit_mcp.server as server
+
+    (tmp_path / "Foo.java").write_text(
+        "class Foo {\n"
+        "  void bar() {\n"
+        "    if (!Foo.this.dep.mo60993a(ctx)) { return; }\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(
+        server.index_manager._indexes, "idx-fallback",  # noqa: SLF001
+        SimpleNamespace(root_path=str(tmp_path)),
+    )
+    sites = server._source_call_sites("idx-fallback", "mo60993a", limit=10)
+    assert len(sites) == 1
+    assert sites[0]["location"]["start_line"] == 3
+    assert sites[0]["resolution"] == "source-match"
+    assert sites[0]["confidence"] == "uncertain"
+    assert sites[0]["kind"] == "source-call-site"
+
+
+def test_source_call_sites_unknown_index_is_empty(monkeypatch) -> None:
+    import audit_mcp.server as server
+    assert server._source_call_sites("no-such-index", "foo", limit=10) == []
+
+
 def test_bare_name_ambiguity_unions_all_nodes() -> None:
     # Two distinct real methods share the bare name foo; a resolved caller of
     # each must both be found (a last-wins name map would drop one).

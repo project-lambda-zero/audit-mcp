@@ -84,6 +84,93 @@ def _gpu(index_id: str) -> Any:
     return index_manager.get_gpu_engine(index_id)
 
 
+# Source extensions the callers_of textual fallback scans. Broader than the
+# C/C++-only SourceSearcher (which never sees .java/.kt), because the calls
+# the parser drops most often are in obfuscated Android / Kotlin.
+_FALLBACK_SOURCE_EXTS = frozenset({
+    ".java", ".kt", ".kts", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+    ".cjs", ".go", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp",
+    ".hh", ".cs", ".rb", ".php", ".swift", ".m", ".mm", ".scala", ".dart",
+    ".sol",
+})
+_FALLBACK_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "build", "out", "third_party", "__pycache__",
+})
+# Bound the worst case: a name with no textual hit must not walk an entire
+# 250k-file tree unbounded. Stops after this many files scanned.
+_FALLBACK_MAX_FILES = 40_000
+
+
+def _source_call_sites(index_id: str, name: str, limit: int) -> list[dict[str, Any]]:
+    """Textual call sites of ``name`` -- a last-resort fallback for calls the
+    parser dropped entirely.
+
+    Interface / DI dispatch is recovered by the graph engine's virtual
+    resolution, but some calls produce no edge at all (e.g. a qualified-this
+    receiver ``Outer.this.field.method(...)`` inside a nested / anonymous /
+    coroutine class). With no edge, callers_of has nothing to return. This
+    greps the indexed source for ``.<name>(`` so the agent still learns where
+    the method is called and can read the site directly.
+
+    Over-approximates: a textual match may sit in a comment or string, or hit
+    an unrelated method that shares the obfuscated name. Every site is tagged
+    ``resolution="source-match"`` / ``confidence="uncertain"`` so a consumer
+    never mistakes it for a resolved graph edge. Walks the index root itself
+    (multi-language) rather than the C/C++-only SourceSearcher, and is bounded
+    by ``limit`` matches and ``_FALLBACK_MAX_FILES`` files scanned.
+    """
+    import os as _os
+    import re as _re
+
+    entry = index_manager._indexes.get(index_id)  # noqa: SLF001
+    root = getattr(entry, "root_path", None) if entry is not None else None
+    if not root or not name:
+        return []
+    try:
+        pat = _re.compile(r"\." + _re.escape(name) + r"\s*\(")
+    except _re.error:
+        return []
+    sites: list[dict[str, Any]] = []
+    scanned = 0
+    for dirpath, dirnames, filenames in _os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _FALLBACK_SKIP_DIRS]
+        for fn in filenames:
+            if _os.path.splitext(fn)[1].lower() not in _FALLBACK_SOURCE_EXTS:
+                continue
+            scanned += 1
+            if scanned > _FALLBACK_MAX_FILES:
+                return sites
+            fp = _os.path.join(dirpath, fn)
+            try:
+                with open(fp, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            # One search over the whole file: the vast majority have no hit,
+            # so this skips them without a per-line Python loop. Only split
+            # into lines (to recover line numbers) when there is a match.
+            if not pat.search(text):
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                if pat.search(line):
+                    sites.append({
+                        "id": f"{fp}:{i}",
+                        "name": name,
+                        "kind": "source-call-site",
+                        "location": {
+                            "file_path": fp,
+                            "start_line": i,
+                            "end_line": i,
+                        },
+                        "text": line.strip()[:200],
+                        "resolution": "source-match",
+                        "confidence": "uncertain",
+                    })
+                    if len(sites) >= limit:
+                        return sites
+    return sites
+
+
 def _annotation_kind(kind: str) -> Any:
     """Resolve a string into the trailmark ``AnnotationKind`` enum."""
     from trailmark.models.annotations import AnnotationKind
@@ -370,7 +457,19 @@ def callers_of(
         engine, name, bounds, gpu_engine=_gpu(index_id),
         include_virtual=include_virtual,
     )
-    return _bounded_envelope(result, "callers")
+    env = _bounded_envelope(result, "callers")
+    # Last-resort textual fallback: when the call graph (including virtual
+    # interface/DI resolution) yields no caller, the call may have been
+    # dropped by the parser entirely. Surface textual call sites so the
+    # agent can inspect them instead of concluding the method is uncalled.
+    if include_virtual and not env["callers"]:
+        sites = _source_call_sites(index_id, name, limit)
+        if sites:
+            env["callers"] = sites
+            env["total"] = len(sites)
+            env["returned"] = len(sites)
+            env["fallback"] = "source-match"
+    return env
 
 
 @mcp.tool()
