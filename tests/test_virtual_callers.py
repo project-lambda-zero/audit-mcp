@@ -192,3 +192,101 @@ def test_bare_name_ambiguity_unions_all_nodes() -> None:
     assert {d["id"] for d in gpu.callers_of("foo", include_virtual=False)} == {
         "C:C.x", "D:D.y",
     }
+
+
+def test_callers_of_bare_name_bounded_by_cap(monkeypatch) -> None:
+    """An obfuscated bare name colliding across many same-name nodes must not
+    fan the per-node BFS out unbounded. The engine caps the same-name +
+    virtual expansion at ``VIRTUAL_MAX_CANDIDATES`` and appends exactly one
+    sentinel dict so callers can distinguish partial from exhaustive results.
+    """
+    from audit_mcp import gpu_graph
+
+    monkeypatch.setattr(gpu_graph, "VIRTUAL_MAX_CANDIDATES", 3)
+
+    # 5 real methods share the bare name foo (interface + 4 impls, or a
+    # deeply obfuscated single-letter name); X.bar calls the first of them.
+    nodes = [
+        _Unit("A:A.foo", "foo"),
+        _Unit("B:B.foo", "foo"),
+        _Unit("C:C.foo", "foo"),
+        _Unit("D:D.foo", "foo"),
+        _Unit("E:E.foo", "foo"),
+        _Unit("X:X.bar", "bar"),
+    ]
+    edges = [_Edge("X:X.bar", "A:A.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+
+    result = gpu.callers_of("foo", include_virtual=True)
+    ids = [d["id"] for d in result]
+
+    # Real caller of the (still-visited) A.foo must be found.
+    assert "X:X.bar" in ids
+    # Sentinel must be present exactly once, tagged as a cap event.
+    assert ids.count("__virtual_truncated__") == 1
+    sentinel = next(d for d in result if d["id"] == "__virtual_truncated__")
+    assert sentinel["name"] == "__virtual_truncated__"
+    assert sentinel["resolution"] == "cap"
+    assert sentinel["confidence"] == "n/a"
+    assert "capped at" in sentinel["note"]
+    # The reported cap/total in the note must reflect real numbers, not zeros.
+    assert "of 5" in sentinel["note"]  # total_direct == 5
+    # Bounded output: at most cap (3) real caller entries + 1 sentinel.
+    real_entries = [d for d in result if d["id"] != "__virtual_truncated__"]
+    assert len(real_entries) <= 3
+
+
+def test_callers_of_below_cap_returns_no_sentinel(monkeypatch) -> None:
+    """When same-name and virtual candidates fit under the cap, the sentinel
+    must not appear -- shape is unchanged from the pre-cap behavior.
+    """
+    from audit_mcp import gpu_graph
+
+    monkeypatch.setattr(gpu_graph, "VIRTUAL_MAX_CANDIDATES", 3)
+
+    # 2 same-name nodes (< cap=3), 1 concrete caller, no virtual edges.
+    nodes = [
+        _Unit("A:A.foo", "foo"),
+        _Unit("B:B.foo", "foo"),
+        _Unit("X:X.bar", "bar"),
+    ]
+    edges = [_Edge("X:X.bar", "A:A.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+
+    result = gpu.callers_of("foo", include_virtual=True)
+    assert {d["id"] for d in result} == {"X:X.bar"}
+    assert not any(d["id"] == "__virtual_truncated__" for d in result)
+
+
+def test_callees_of_bare_name_bounded_by_cap(monkeypatch) -> None:
+    """Symmetric guard on the forward direction: ambiguous bare-name
+    resolution on callees_of also caps its expansion and emits the sentinel.
+    """
+    from audit_mcp import gpu_graph
+
+    monkeypatch.setattr(gpu_graph, "VIRTUAL_MAX_CANDIDATES", 3)
+
+    # 5 same-name methods bar; the first one has a resolved outgoing edge.
+    nodes = [
+        _Unit("A:A.bar", "bar"),
+        _Unit("B:B.bar", "bar"),
+        _Unit("C:C.bar", "bar"),
+        _Unit("D:D.bar", "bar"),
+        _Unit("E:E.bar", "bar"),
+        _Unit("H:H.helper", "helper"),
+    ]
+    edges = [_Edge("A:A.bar", "H:H.helper")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+
+    result = gpu.callees_of("bar", include_virtual=True)
+    ids = [d["id"] for d in result]
+
+    assert "H:H.helper" in ids
+    assert ids.count("__virtual_truncated__") == 1
+    sentinel = next(d for d in result if d["id"] == "__virtual_truncated__")
+    assert sentinel["resolution"] == "cap"
+    assert sentinel["confidence"] == "n/a"
+    assert "of 5" in sentinel["note"]

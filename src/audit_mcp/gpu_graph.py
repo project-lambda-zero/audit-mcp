@@ -14,18 +14,56 @@ Transfer to GPU happens once; subsequent SpMV operations stay on-device.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
 
 import numpy as np
 import scipy.sparse as sp_sparse
 
-__all__ = ["GpuGraphEngine", "from_trailmark"]
+__all__ = ["GpuGraphEngine", "from_trailmark", "VIRTUAL_MAX_CANDIDATES"]
 
 _log = logging.getLogger(__name__)
 
 # Below this edge count, GPU transfer overhead exceeds the compute gain.
 _GPU_THRESHOLD = 50_000
+
+# Upper bound on same-name + virtual-name-match candidates iterated per
+# ``callers_of`` / ``callees_of`` call. A single-letter obfuscated method
+# name can collide with thousands of interface + implementation nodes and
+# thousands of unresolved receiver-method call sites; without a cap the
+# per-node BFS + virtual union blows past the per-tool wall-clock budget.
+# Override via env ``AUDIT_MCP_VIRTUAL_MAX_CANDIDATES``.
+_DEFAULT_VIRTUAL_MAX_CANDIDATES = 200
+
+
+def _read_virtual_max_candidates() -> int:
+    override = os.environ.get("AUDIT_MCP_VIRTUAL_MAX_CANDIDATES")
+    if override:
+        try:
+            return max(1, int(override))
+        except ValueError:
+            _log.warning(
+                "ignoring non-integer env override AUDIT_MCP_VIRTUAL_MAX_CANDIDATES=%r",
+                override,
+            )
+    return _DEFAULT_VIRTUAL_MAX_CANDIDATES
+
+
+VIRTUAL_MAX_CANDIDATES = _read_virtual_max_candidates()
+
+
+def _virtual_truncated_sentinel(cap: int, total: int) -> dict[str, Any]:
+    return {
+        "id": "__virtual_truncated__",
+        "name": "__virtual_truncated__",
+        "resolution": "cap",
+        "confidence": "n/a",
+        "note": (
+            f"virtual/same-name resolution capped at {cap} of {total} "
+            "candidates; add the class qualifier to the name for exhaustive results"
+        ),
+    }
 
 
 def _try_import_cupy() -> tuple[Any, Any, bool]:
@@ -213,33 +251,68 @@ class GpuGraphEngine:
 
         Implementation: ``A.T @ v`` gives the true forward step (nodes v
         points TO = nodes v calls); the CSR was built ``rows=src, cols=tgt``.
+
+        For pathologically ambiguous names (a single-letter obfuscated
+        method colliding across an interface and many implementations, or
+        an enormous virtual-name-match target list), the same-name and
+        virtual expansions are capped at :data:`VIRTUAL_MAX_CANDIDATES`
+        combined. When any truncation occurs, a single sentinel dict with
+        ``id == "__virtual_truncated__"`` is appended so the caller can
+        distinguish partial from exhaustive results.
         """
         indices = self._name_to_indices.get(name) or (
             [self._resolve(name)] if self._resolve(name) is not None else []
         )
         if not indices:
             return []
+        cap = VIRTUAL_MAX_CANDIDATES
+        total_direct = len(indices)
+        capped_indices = indices[:cap] if total_direct > cap else indices
+        direct_truncated = total_direct > cap
+        query = set(indices)
         adj_t = self._adj_t_gpu if self._gpu else self._adj_t_cpu
         found: dict[int, dict[str, Any]] = {}
-        query = set(indices)
-        for idx in indices:
+        for idx in capped_indices:
             visited = self._spmv_bfs(idx, adj_t, max_depth=1)
             for i in np.where(visited)[0]:
                 if i not in query:
                     found[int(i)] = self._dicts[int(i)]
         result = list(found.values())
+        virtual_truncated = False
+        virtual_total = 0
+        virtual_cap = 0
         if include_virtual:
             seen = {d["id"] for d in result}
-            for idx in indices:
+            # Budget the virtual expansion so total candidates iterated
+            # (direct same-name indices + virtual-name-match targets) stays
+            # under the cap. When ``direct_truncated`` already consumed the
+            # full budget, no virtual candidates are visited.
+            direct_consumed = len(capped_indices)
+            remaining = max(0, cap - direct_consumed)
+            # Enumerate every candidate virtual target ONCE so we can report
+            # an accurate total for the sentinel.
+            virtual_targets: list[int] = []
+            v_seen: set[int] = set()
+            for idx in capped_indices:
                 for mname in self._unresolved_out_names.get(idx, ()):
                     for tgt in self._name_to_indices.get(mname, ()):
-                        if tgt in query:
+                        if tgt in query or tgt in v_seen:
                             continue
-                        tid = self._dicts[tgt]["id"]
-                        if tid in seen:
-                            continue
-                        seen.add(tid)
-                        result.append(self._virtual_caller_dict(tgt))
+                        v_seen.add(tgt)
+                        virtual_targets.append(tgt)
+            virtual_total = len(virtual_targets)
+            virtual_cap = min(virtual_total, remaining)
+            for tgt in virtual_targets[:virtual_cap]:
+                tid = self._dicts[tgt]["id"]
+                if tid in seen:
+                    continue
+                seen.add(tid)
+                result.append(self._virtual_caller_dict(tgt))
+            virtual_truncated = virtual_total > virtual_cap
+        if direct_truncated or virtual_truncated:
+            reported_total = total_direct + virtual_total if include_virtual else total_direct
+            reported_cap = len(capped_indices) + (virtual_cap if include_virtual else 0)
+            result.append(_virtual_truncated_sentinel(reported_cap, reported_total))
         return result
 
     def callers_of(self, name: str, include_virtual: bool = False) -> list[dict[str, Any]]:
@@ -254,24 +327,44 @@ class GpuGraphEngine:
 
         Uses the original (non-transposed) adjacency: ``A @ v`` gives
         predecessors of v, i.e. callers when edges are caller\u2192callee.
+
+        For pathologically ambiguous names (a single-letter obfuscated
+        method colliding across an interface and many implementations, or
+        an enormous unresolved-caller list), the same-name and virtual
+        expansions are capped at :data:`VIRTUAL_MAX_CANDIDATES` combined.
+        When any truncation occurs, a single sentinel dict with
+        ``id == "__virtual_truncated__"`` is appended so the caller can
+        distinguish partial from exhaustive results.
         """
         indices = self._name_to_indices.get(name) or (
             [self._resolve(name)] if self._resolve(name) is not None else []
         )
         if not indices:
             return []
+        cap = VIRTUAL_MAX_CANDIDATES
+        total_direct = len(indices)
+        capped_indices = indices[:cap] if total_direct > cap else indices
+        direct_truncated = total_direct > cap
+        query = set(indices)
         adj = self._adj_gpu if self._gpu else self._adj_cpu
         found: dict[int, dict[str, Any]] = {}
-        query = set(indices)
-        for idx in indices:
+        for idx in capped_indices:
             visited = self._spmv_bfs(idx, adj, max_depth=1)
             for i in np.where(visited)[0]:
                 if i not in query:
                     found[int(i)] = self._dicts[int(i)]
         result = list(found.values())
+        virtual_truncated = False
+        virtual_total = 0
+        virtual_cap = 0
         if include_virtual:
             seen = {d["id"] for d in result}
-            for src_idx in self._unresolved_callers_by_name.get(name, ()):
+            direct_consumed = len(capped_indices)
+            remaining = max(0, cap - direct_consumed)
+            virtual_sources = self._unresolved_callers_by_name.get(name, ())
+            virtual_total = len(virtual_sources)
+            virtual_cap = min(virtual_total, remaining)
+            for src_idx in virtual_sources[:virtual_cap]:
                 if src_idx in query:
                     continue
                 sid = self._dicts[src_idx]["id"]
@@ -279,6 +372,11 @@ class GpuGraphEngine:
                     continue
                 seen.add(sid)
                 result.append(self._virtual_caller_dict(src_idx))
+            virtual_truncated = virtual_total > virtual_cap
+        if direct_truncated or virtual_truncated:
+            reported_total = total_direct + virtual_total if include_virtual else total_direct
+            reported_cap = len(capped_indices) + (virtual_cap if include_virtual else 0)
+            result.append(_virtual_truncated_sentinel(reported_cap, reported_total))
         return result
 
     def reachable_from(self, name: str, max_depth: int = 20) -> list[dict[str, Any]]:
