@@ -290,3 +290,39 @@ def test_callees_of_bare_name_bounded_by_cap(monkeypatch) -> None:
     assert sentinel["resolution"] == "cap"
     assert sentinel["confidence"] == "n/a"
     assert "of 5" in sentinel["note"]
+
+
+def test_callers_qualified_name_resolves_via_trailing_fallback() -> None:
+    # Agents query the qualified form they read from decompiled code
+    # (Class.method / pkg.Class.method), but name_to_indices and the
+    # unresolved-name maps are keyed by the bare trailing name. A qualified
+    # query must fall back to the trailing method name instead of reporting a
+    # false "zero callers" (the wiring bug that made a panel unanimously and
+    # wrongly call a live signature check dead code).
+    nodes = [
+        _Unit("hq0:C16753d.mo69185a", "mo69185a"),
+        _Unit("gg0:C15635b.mo60993a", "mo60993a"),
+    ]
+    edges = [_Edge("gg0:C15635b.mo60993a", "this.checker.mo69185a")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    expected = {"gg0:C15635b.mo60993a"}
+    bare = gpu.callers_of("mo69185a", include_virtual=True)
+    assert {d["id"] for d in bare} == expected
+    qualified = gpu.callers_of("C16753d.mo69185a", include_virtual=True)
+    assert {d["id"] for d in qualified} == expected
+    assert qualified[0]["resolution"] == "virtual:name-match"
+    fq = gpu.callers_of("hq0.C16753d.mo69185a", include_virtual=True)
+    assert {d["id"] for d in fq} == expected
+
+
+def test_callees_qualified_name_resolves_via_trailing_fallback() -> None:
+    nodes = [
+        _Unit("gg0:C15635b.mo60993a", "mo60993a"),
+        _Unit("hq0:C16753d.mo69185a", "mo69185a"),
+    ]
+    edges = [_Edge("gg0:C15635b.mo60993a", "this.checker.mo69185a")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    resolved = gpu.callees_of("C15635b.mo60993a", include_virtual=True)
+    assert "hq0:C16753d.mo69185a" in {d["id"] for d in resolved}

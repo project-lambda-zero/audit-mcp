@@ -241,6 +241,22 @@ class GpuGraphEngine:
         d["confidence"] = "inferred"
         return d
 
+    @staticmethod
+    def _fallback_name(name: str) -> str | None:
+        """Trailing method name for a qualified query.
+
+        ``name_to_indices`` and the unresolved-name maps are keyed by the
+        bare trailing method name. A qualified query (``Class.method`` or
+        ``pkg.Class.method``) -- the form an agent reads from decompiled
+        code and passes to callers_of / callees_of -- otherwise resolves to
+        nothing and reports a false "zero callers". Returns the trailing
+        segment when ``name`` is qualified, else None.
+        """
+        trailing = _trailing_method_name(name)
+        if trailing and trailing != name:
+            return trailing
+        return None
+
     def callees_of(self, name: str, include_virtual: bool = False) -> list[dict[str, Any]]:
         """Direct callees (depth=1 forward BFS).
 
@@ -260,8 +276,12 @@ class GpuGraphEngine:
         ``id == "__virtual_truncated__"`` is appended so the caller can
         distinguish partial from exhaustive results.
         """
-        indices = self._name_to_indices.get(name) or (
-            [self._resolve(name)] if self._resolve(name) is not None else []
+        key = (
+            name if name in self._name_to_indices
+            else (self._fallback_name(name) or name)
+        )
+        indices = self._name_to_indices.get(key) or (
+            [self._resolve(key)] if self._resolve(key) is not None else []
         )
         if not indices:
             return []
@@ -336,8 +356,12 @@ class GpuGraphEngine:
         ``id == "__virtual_truncated__"`` is appended so the caller can
         distinguish partial from exhaustive results.
         """
-        indices = self._name_to_indices.get(name) or (
-            [self._resolve(name)] if self._resolve(name) is not None else []
+        key = (
+            name if name in self._name_to_indices
+            else (self._fallback_name(name) or name)
+        )
+        indices = self._name_to_indices.get(key) or (
+            [self._resolve(key)] if self._resolve(key) is not None else []
         )
         if not indices:
             return []
@@ -361,7 +385,7 @@ class GpuGraphEngine:
             seen = {d["id"] for d in result}
             direct_consumed = len(capped_indices)
             remaining = max(0, cap - direct_consumed)
-            virtual_sources = self._unresolved_callers_by_name.get(name, ())
+            virtual_sources = self._unresolved_callers_by_name.get(key, ())
             virtual_total = len(virtual_sources)
             virtual_cap = min(virtual_total, remaining)
             for src_idx in virtual_sources[:virtual_cap]:

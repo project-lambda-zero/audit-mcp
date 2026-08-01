@@ -122,12 +122,19 @@ def _source_call_sites(index_id: str, name: str, limit: int) -> list[dict[str, A
     import os as _os
     import re as _re
 
+    from audit_mcp.gpu_graph import _trailing_method_name
+
     entry = index_manager._indexes.get(index_id)  # noqa: SLF001
     root = getattr(entry, "root_path", None) if entry is not None else None
     if not root or not name:
         return []
+    # Grep the bare trailing method name: source calls a method as
+    # ``.<method>(`` regardless of how the caller qualified the query
+    # (``Class.method`` / ``pkg.Class.method``). Without this a qualified
+    # query matches nothing here just as it does in the graph.
+    method = _trailing_method_name(name) or name
     try:
-        pat = _re.compile(r"\." + _re.escape(name) + r"\s*\(")
+        pat = _re.compile(r"\." + _re.escape(method) + r"\s*\(")
     except _re.error:
         return []
     sites: list[dict[str, Any]] = []
@@ -155,7 +162,7 @@ def _source_call_sites(index_id: str, name: str, limit: int) -> list[dict[str, A
                 if pat.search(line):
                     sites.append({
                         "id": f"{fp}:{i}",
-                        "name": name,
+                        "name": method,
                         "kind": "source-call-site",
                         "location": {
                             "file_path": fp,
