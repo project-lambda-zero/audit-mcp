@@ -10,11 +10,26 @@ requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"
 readme = "README.md"
 
+# INSTALL NOTE -- non-reproducible resolve, force-install required.
+# trailmark 0.5.0 requires tree-sitter-language-pack>=1.9, but semble (all
+# versions incl. 0.5.2) declares tree-sitter-language-pack<1.8.0. That cap
+# is conservative -- semble 0.5.2 is verified working with tsl 1.13.7 -- but
+# pip's resolver treats it as a hard conflict, so a plain `pip install` of
+# this project FAILS with ResolutionImpossible. Install with:
+#   pip install trailmark==0.5.0            # pulls tsl 1.13.7 + tree-sitter 0.25
+#   pip install --no-deps semble==0.5.2     # override semble's conservative tsl cap
+#   pip install model2vec vicinity pathspec orjson "questionary>=2,<3" \
+#               "tree-sitter<0.26,>=0.25"   # semble runtime deps (minus tsl)
+# Revert to a clean resolve by pinning trailmark<0.4 (its tsl allows <1.8),
+# or once semble relaxes its tree-sitter-language-pack upper bound upstream.
 dependencies = [
-    "semble>=0.2.0",
+    "semble>=0.5.2",
     "model2vec>=0.4.0",
-    "trailmark>=0.3.0",
-    "tree-sitter-language-pack<1.0",
+    "trailmark>=0.5.0",
+    # See INSTALL NOTE above: this range is what trailmark 0.5.0 needs and
+    # what semble 0.5.2 tolerates in practice, but their declared metadata
+    # conflicts, so the combo must be force-installed (pip --no-deps semble).
+    "tree-sitter-language-pack>=1.9,<2.0",
     "fastmcp>=2.0.0",
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",

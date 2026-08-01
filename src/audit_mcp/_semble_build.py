@@ -2,8 +2,8 @@
 
 Invoked as ``python -m audit_mcp._semble_build <root_path> <cache_path>``.
 Loads the potion-code-16M model, builds a SembleIndex from ``root_path``,
-pickles it to ``cache_path``. Exits 0 on success, non-zero on failure with
-a one-line error on stderr.
+and saves it to ``cache_path`` (a directory, via ``SembleIndex.save``).
+Exits 0 on success, non-zero on failure with a one-line error on stderr.
 
 Why a separate process: the parent audit_mcp's single uvicorn worker
 serves HTTP traffic. The semble build is pure-Python CPU work that holds
@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import pickle
 import sys
 import time
 from pathlib import Path
@@ -54,11 +53,14 @@ def main() -> int:
             if default.is_dir():
                 model_dir = str(default)
 
-    try:
-        from model2vec import StaticModel
-    except ImportError as exc:
-        print(f"model2vec import failed: {exc}", file=sys.stderr)
-        return 2
+    # semble 0.5.x ``from_path`` takes a ``model_path`` (a local model dir OR
+    # a Hugging Face name) and loads the StaticModel itself; a local dir
+    # avoids a network fetch. This replaces the old model=StaticModel(...)
+    # argument that 0.2.x used.
+    model_path = (
+        model_dir if (model_dir and Path(model_dir).is_dir())
+        else "minishlab/potion-code-16M"
+    )
 
     try:
         from semble import SembleIndex
@@ -68,34 +70,24 @@ def main() -> int:
 
     t0 = time.time()
     try:
-        if model_dir and Path(model_dir).is_dir():
-            model = StaticModel.from_pretrained(model_dir)
-        else:
-            model = StaticModel.from_pretrained("minishlab/potion-code-16M")
-    except (OSError, RuntimeError) as exc:
-        print(f"model load failed: {exc}", file=sys.stderr)
-        return 3
-    print(f"model loaded in {time.time() - t0:.1f}s", file=sys.stderr)
-
-    t0 = time.time()
-    try:
-        sidx = SembleIndex.from_path(root_path, model=model)
+        sidx = SembleIndex.from_path(root_path, model_path=model_path)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"semble build failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 4
     print(f"semble built in {time.time() - t0:.1f}s", file=sys.stderr)
 
-    # Strip model before pickle (singleton Encoder may not pickle cleanly
-    # across versions; parent re-attaches its own model on load).
+    # Persist via semble's own on-disk format -- ``save`` writes a directory
+    # (bm25_index, chunks.json, metadata.json, semantic_index). Replaces the
+    # old raw pickle, which no longer round-trips a 0.5.x SembleIndex (its
+    # vicinity semantic backend is not plain-pickle-safe). ``load_from_disk``
+    # on the parent side reads this directory back.
     t0 = time.time()
     try:
-        sidx.model = None  # type: ignore[assignment]
-        with cache_path.open("wb") as f:
-            pickle.dump(sidx, f, protocol=pickle.HIGHEST_PROTOCOL)
-    except (pickle.PicklingError, OSError, RecursionError) as exc:
-        print(f"pickle write failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sidx.save(cache_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"semble save failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 5
-    print(f"pickle written in {time.time() - t0:.1f}s ({cache_path.stat().st_size / 1024 / 1024:.0f} MB)", file=sys.stderr)
+    print(f"semble saved in {time.time() - t0:.1f}s to {cache_path}", file=sys.stderr)
 
     return 0
 

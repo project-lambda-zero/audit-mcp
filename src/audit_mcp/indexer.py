@@ -615,7 +615,6 @@ class IndexManager:
         responsive throughout, and pays only a brief GIL window when
         loading the resulting pickle.
         """
-        import pickle  # noqa: PLC0415
         import subprocess  # noqa: PLC0415
         import sys  # noqa: PLC0415
         from pathlib import Path  # noqa: PLC0415
@@ -651,21 +650,24 @@ class IndexManager:
 
         cache_dir = Path.home() / ".audit-mcp" / "semble-cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_path = cache_dir / f"{index_id}.pkl"
+        # semble 0.5.x ``SembleIndex.save`` writes a DIRECTORY (bm25_index,
+        # chunks.json, metadata.json, semantic_index); ``load_from_disk``
+        # reads it back and is self-sufficient (no model reattach needed).
+        # Old 0.2.x single-file "<id>.pkl" caches use a different path and are
+        # simply ignored -> rebuilt once under the new format.
+        cache_path = cache_dir / index_id
 
         # ── Path 1: disk cache hit ─────────────────────────────────
-        if cache_path.exists():
+        if cache_path.is_dir():
             t0 = time.time()
             try:
-                with cache_path.open("rb") as f:
-                    loaded = pickle.load(f)
+                loaded = SembleIndex.load_from_disk(cache_path)
                 if (
                     isinstance(loaded, SembleIndex)
                     and getattr(loaded, "_root", None) is not None
                     and str(loaded._root).replace("\\", "/").lower()
                     == root_path.replace("\\", "/").lower()
                 ):
-                    loaded.model = model
                     _log.info(
                         "semble index loaded for %s from cache in %.1fs",
                         index_id, time.time() - t0,
@@ -673,8 +675,7 @@ class IndexManager:
                     _finish("ready", sidx=loaded)
                     return
                 _log.warning("semble cache stale for %s (root mismatch) — rebuilding", index_id)
-            except (pickle.UnpicklingError, AttributeError, EOFError,
-                    OSError, ImportError) as exc:
+            except (OSError, ValueError, RuntimeError, KeyError, AttributeError) as exc:
                 _log.warning("semble cache unreadable for %s (%s) — rebuilding", index_id, exc)
 
         # ── Path 2: subprocess cold build ──────────────────────────
@@ -764,31 +765,28 @@ class IndexManager:
         if stderr_tail.strip():
             _log.info("semble subprocess stderr for %s:\n%s", index_id, stderr_tail.strip())
 
-        # ── Load freshly-written pickle into parent memory ─────────
-        if not cache_path.exists():
-            err = "subprocess exit 0 but no pickle written"
+        # \u2500\u2500 Load freshly-written semble index into parent memory \u2500\u2500\u2500\u2500\u2500
+        if not cache_path.is_dir():
+            err = "subprocess exit 0 but no semble index written"
             _log.warning("semble subprocess error for %s: %s", index_id, err)
             _finish("error", error=err)
             return
 
         t0 = time.time()
         try:
-            with cache_path.open("rb") as f:
-                loaded = pickle.load(f)
+            loaded = SembleIndex.load_from_disk(cache_path)
             if not isinstance(loaded, SembleIndex):
-                err = f"unpickled object is {type(loaded).__name__}, not SembleIndex"
+                err = f"loaded object is {type(loaded).__name__}, not SembleIndex"
                 _finish("error", error=err)
                 return
-            loaded.model = model
-        except (pickle.UnpicklingError, AttributeError, EOFError,
-                OSError, ImportError) as exc:
-            err = f"pickle load after subprocess failed: {type(exc).__name__}: {exc}"
-            _log.warning("semble pickle load failed for %s: %s", index_id, err)
+        except (OSError, ValueError, RuntimeError, KeyError, AttributeError) as exc:
+            err = f"semble load after subprocess failed: {type(exc).__name__}: {exc}"
+            _log.warning("semble load failed for %s: %s", index_id, err)
             _finish("error", error=err)
             return
 
         _log.info(
-            "semble pickle loaded into parent for %s in %.1fs",
+            "semble index loaded into parent for %s in %.1fs",
             index_id, time.time() - t0,
         )
         _finish("ready", sidx=loaded)

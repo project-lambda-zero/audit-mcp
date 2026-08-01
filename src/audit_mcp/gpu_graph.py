@@ -429,12 +429,21 @@ def _trailing_method_name(target_id: str) -> str:
     """Extract the called method name from an unresolved call target.
 
     trailmark records an unresolved receiver-method call as the raw source
-    expression, e.g. ``this.checker.mo69185a`` or
-    ``context.getPackageManager().getPackageInfo``. The dispatched method is
-    the final ``.`` segment with any trailing call/generic syntax stripped.
-    Returns "" when nothing usable can be extracted.
+    expression. trailmark <=0.3.x stores it bare (``this.checker.mo69185a``,
+    ``context.getPackageManager().getPackageInfo``); trailmark >=0.4 wraps it
+    as a proxy node id ``proxy.unresolved:<raw-expr>``. The dispatched method
+    is the final ``.`` segment of the raw expression, with any trailing
+    call/generic syntax stripped. Returns "" when nothing usable can be
+    extracted.
     """
-    tail = target_id.rsplit(".", 1)[-1] if "." in target_id else target_id
+    raw = target_id
+    # Strip a proxy-node prefix (proxy.unresolved:<expr>, proxy.external:...)
+    # so the leading ``proxy.<kind>`` dots don't get mistaken for the
+    # receiver path. Only unresolved targets reach here, and their bare
+    # (<=0.3.x) form carries no colon, so this is a no-op there.
+    if ":" in raw:
+        raw = raw.rsplit(":", 1)[-1]
+    tail = raw.rsplit(".", 1)[-1] if "." in raw else raw
     # Drop argument / generic / subscript tails: foo(...), foo<...>, foo[...].
     for sep in ("(", "<", "[", " "):
         cut = tail.find(sep)

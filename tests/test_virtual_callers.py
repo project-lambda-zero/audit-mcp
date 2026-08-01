@@ -64,6 +64,7 @@ def _engine(nodes: list[_Unit], edges: list[_Edge]) -> _Engine:
 
 
 def test_trailing_method_name() -> None:
+    # trailmark <=0.3.x bare receiver expressions
     assert _trailing_method_name("this.checker.mo69185a") == "mo69185a"
     assert (
         _trailing_method_name("context.getPackageManager().getPackageInfo")
@@ -71,6 +72,27 @@ def test_trailing_method_name() -> None:
     )
     assert _trailing_method_name("Base64.decode") == "decode"
     assert _trailing_method_name("bare") == "bare"
+    # trailmark >=0.4 proxy.unresolved:<expr> node ids
+    assert _trailing_method_name("proxy.unresolved:this.dep.mo69185a") == "mo69185a"
+    assert _trailing_method_name("proxy.unresolved:foo") == "foo"
+    assert _trailing_method_name("proxy.unresolved:a.b().c") == "c"
+
+
+def test_virtual_caller_resolves_proxy_node() -> None:
+    """trailmark >=0.4 wraps an unresolved call as a proxy.unresolved node;
+    the virtual resolver must still recover the caller by method name.
+    """
+    nodes = [
+        _Unit("Impl:Impl.foo", "foo"),
+        _Unit("Caller:Caller.bar", "bar"),
+    ]
+    edges = [_Edge("Caller:Caller.bar", "proxy.unresolved:this.dep.foo")]
+    gpu = from_trailmark(_engine(nodes, edges))
+    assert gpu is not None
+    assert gpu.callers_of("foo", include_virtual=False) == []
+    assert {d["id"] for d in gpu.callers_of("foo", include_virtual=True)} == {
+        "Caller:Caller.bar",
+    }
 
 
 def test_virtual_caller_resolves_interface_dispatch() -> None:
