@@ -16,6 +16,7 @@ transport so callers see one cache across both.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -25,6 +26,12 @@ from typing import Any
 
 from fastmcp import FastMCP
 
+from audit_mcp.git_source import (
+    GitSourceError,
+    materialize_repository,
+    normalize_git_clone_url,
+    normalize_git_ref,
+)
 from audit_mcp.indexer import IndexManager
 from audit_mcp.query_bounds import (
     BoundedResult,
@@ -227,66 +234,44 @@ def _repo_slug(repo_url: str, ref: str | None) -> str:
         base = base[:-4]
     slug = _SAFE_NAME_RE.sub("_", base.replace("/", "_"))
     suffix = _SAFE_NAME_RE.sub("_", ref) if ref else "HEAD"
-    return f"{slug}@{suffix}"
+    digest = hashlib.sha256(f"{repo_url}\0{ref or ''}".encode()).hexdigest()[:16]
+    return f"{slug[-48:]}-{digest}@{suffix[:40]}"
+
+
+def _clone_repo_sync(repo_url: str, ref: str | None) -> dict[str, Any]:
+    """Background worker for clone_repo; all expected failures stay typed."""
+    try:
+        destination = _clone_dir() / _repo_slug(repo_url, ref)
+        return materialize_repository(
+            repo_url,
+            ref,
+            destination,
+            timeout_seconds=_CLONE_TIMEOUT_SECONDS,
+        )
+    except GitSourceError as exc:
+        return exc.envelope()
 
 
 @mcp.tool()
 def clone_repo(repo_url: str, ref: str = "") -> dict[str, Any]:
-    """Shallow-clone ``repo_url`` into the MCP server's clone cache.
+    """Submit a branch, tag, HEAD, or full 40-hex commit checkout.
 
-    The server owns the working tree — callers pass the returned ``path``
-    straight into :func:`index_codebase`. Re-cloning the same (repo, ref)
-    pair is idempotent: it does ``git fetch + checkout`` on the existing
-    checkout instead of a fresh clone.
-
-    Returns ``{"status": "ready", "path": "...", "repo_url": "...",
-    "ref": "..."}`` on success, or ``{"status": "error", "error": "..."}``.
-    Clone root defaults to ``~/.cache/audit-mcp/clones`` and is overridable
-    via the ``AUDIT_MCP_CLONE_DIR`` env var.
+    Returns ``pending`` + ``task_id`` immediately; poll with :func:`poll_task`.
+    Credentials and CA trust are fixed server-side deployment inputs, never
+    tool arguments. Fresh and cached checkouts use the same fetch/detach path
+    and every success identifies the exact ``resolved_ref`` commit.
     """
-    import shutil
-    import subprocess
-
-    if not repo_url:
-        return {"status": "error", "error": "repo_url required"}
-    if not shutil.which("git"):
-        return {"status": "error", "error": "git is not installed on the MCP server"}
-
-    ref_clean = ref.strip() or None
-    dest = _clone_dir() / _repo_slug(repo_url, ref_clean)
-
     try:
-        if (dest / ".git").exists():
-            subprocess.run(  # noqa: S603
-                ["git", "-C", str(dest), "fetch", "--depth", "1", "origin", ref_clean or "HEAD"],
-                capture_output=True, check=True, timeout=_CLONE_TIMEOUT_SECONDS,
-            )
-            if ref_clean:
-                subprocess.run(  # noqa: S603
-                    ["git", "-C", str(dest), "checkout", "FETCH_HEAD"],
-                    capture_output=True, check=True, timeout=_CLONE_TIMEOUT_SECONDS,
-                )
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            cmd = ["git", "clone", "--depth", "1"]
-            if ref_clean:
-                cmd += ["--branch", ref_clean]
-            cmd += [repo_url, str(dest)]
-            subprocess.run(  # noqa: S603
-                cmd, capture_output=True, check=True, timeout=_CLONE_TIMEOUT_SECONDS,
-            )
-    except subprocess.CalledProcessError as exc:
-        err = (exc.stderr or b"").decode(errors="replace").strip()[:400]
-        return {"status": "error", "error": f"git failed (exit {exc.returncode}): {err}"}
-    except subprocess.TimeoutExpired:
-        return {"status": "error", "error": f"git timed out after {_CLONE_TIMEOUT_SECONDS}s"}
-
-    return {
-        "status": "ready",
-        "path": str(dest),
-        "repo_url": repo_url,
-        "ref": ref_clean or "HEAD",
-    }
+        normalized_url = normalize_git_clone_url(repo_url)
+        requested_ref = normalize_git_ref(ref)
+    except GitSourceError as exc:
+        return exc.envelope()
+    task_id = task_runner.submit(
+        kind="clone_repo",
+        index_id="",
+        fn=partial(_clone_repo_sync, normalized_url, requested_ref),
+    )
+    return {"task_id": task_id, "status": "pending", "kind": "clone_repo"}
 
 
 @mcp.tool()

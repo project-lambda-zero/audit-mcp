@@ -52,6 +52,98 @@ audit-mcp --mode http --port 18822
 
 API docs show up at `http://127.0.0.1:18822/docs`. FastAPI swagger and everything. Beautiful.
 
+### Private Git repositories and enterprise CAs
+
+`clone_repo(repo_url, ref)` is asynchronous. It returns
+`{"status": "pending", "task_id": "...", "kind": "clone_repo"}`; call
+`poll_task(task_id)` until `status == "completed"`, then read `result`. A
+successful result is `status: "ready"` with `path`, the requested `ref`, and
+the exact commit in `resolved_ref`. Branches, tags, `HEAD`, and full 40-hex
+commit ids all use the same fetch + detached-checkout path for fresh and
+cached repositories. An unavailable object returns
+`result.error_kind == "ref_unavailable"`.
+
+Repository URLs must be clone URLs, not browser URLs. GitHub `/blob/` and
+`/tree/`, GitLab `/-/blob/` and `/-/tree/`, Bitbucket
+`/projects/<project>/repos/<repo>[/browse]`, query strings, and fragments are
+rejected with `error_kind == "url_form_invalid"` before Git starts. HTTPS
+userinfo is rejected with `credential_in_url`. Do not put tokens in
+`repo_url`, and do not configure a global `insteadOf` rewrite.
+
+#### Server-owned credentials
+
+Credentials are deployment inputs, not MCP tool arguments. For HTTPS, mount a
+mode-0600 Git credential-store file and set:
+
+```bash
+export AUDIT_MCP_GIT_CREDENTIAL_FILE=/run/secrets/git-credentials
+```
+
+The store contains one entry per host (username/token values must be
+percent-encoded in the store format). audit-mcp fixes
+`credential.useHttpPath=false`, resets inherited helpers when this variable is
+set, and selects only this store. Alternatively, install an executable
+askpass program outside the tool schema and set
+`AUDIT_MCP_GIT_ASKPASS=/opt/aila/bin/git-askpass`. SSH keys, known-host files,
+and any SSH askpass configuration are likewise mounted/provisioned on the
+server. Interactive terminal prompts are disabled.
+
+A Compose override can mount the store without changing the repository URL:
+
+```yaml
+services:
+  audit-mcp:
+    environment:
+      AUDIT_MCP_GIT_CREDENTIAL_FILE: /run/secrets/git-credentials
+    volumes:
+      - /secure/path/git-credentials:/run/secrets/git-credentials:ro
+```
+
+Never print the credential file, and never pass its contents through an
+environment variable, URL, descriptor, or command argument.
+
+#### Capture, import, verify, and rotate an internal CA
+
+1. Capture the presented chain and authenticate the selected certificate by
+   an out-of-band fingerprint from the PKI owner:
+
+   ```bash
+   openssl s_client -servername git.example.test \
+     -connect git.example.test:443 -showcerts </dev/null
+   ```
+
+   Save the issuing/root trust anchor, **not the server leaf certificate**, as
+   `certs/internal-root-ca.pem`. A root is preferred; an issuing intermediate
+   is appropriate only when that is the deployment's explicit trust policy.
+2. Mount that directory read-only at `/etc/aila/ca` in audit-mcp and every
+   AILA API/worker container. The supplied entrypoints import both `.pem` and
+   `.crt` files into the OS store with `update-ca-certificates`, persist Git's
+   `http.sslCAInfo`, and export the resulting bundle for OpenSSL, curl,
+   Python, and Node consumers. The container must be recreated after a mount
+   or trust-anchor change; editing files inside a running container is not a
+   persistent installation path.
+3. To rotate, add the new anchor beside the old one and recreate containers.
+   Verify private clones and other internal HTTPS clients, then remove the
+   old anchor and recreate again. This gives an overlap window without ever
+   setting `sslVerify=false`.
+4. Verify from the ingestion container (with credentials already configured):
+
+   ```bash
+   docker compose -f deploy/docker-compose.yml exec audit-mcp \
+     git ls-remote https://git.example.test/acme/widgets.git HEAD
+   ```
+
+   A verification failure caused by an untrusted chain is returned by the
+   tool as `error_kind == "tls_ca_untrusted"` with the trust-source remedy.
+   Authentication and unavailable-ref failures remain distinct.
+
+The provided `deploy/docker-compose.yml` mounts the shared
+`vr_source_staging` volume at `/data/vr-sources`, with the Git cache at
+`/data/vr-sources/git-clones`. Create the external volume once with
+`docker volume create vr_source_staging`. The AILA API and VR workers must
+mount the **same volume at the same absolute path**; source archive paths and
+clone results are otherwise not portable between services.
+
 ## Wire It Into Claude Desktop
 
 Add this to your `claude_desktop_config.json`:
@@ -295,6 +387,11 @@ What makes this work:
 | `AUDIT_MCP_MAX_ENGINES` | `8` | Max engines in memory before LRU eviction kicks in |
 | `AUDIT_MCP_HTTP_HOST` | `127.0.0.1` | HTTP server bind address |
 | `AUDIT_MCP_HTTP_PORT` | `18822` | HTTP server port |
+| `AUDIT_MCP_CLONE_DIR` | `~/.cache/audit-mcp/clones` (`/data/vr-sources/git-clones` in the image) | Persistent Git checkout cache |
+| `AUDIT_MCP_GIT_CREDENTIAL_FILE` | unset | Server-owned per-host Git credential-store file |
+| `AUDIT_MCP_GIT_ASKPASS` | unset | Server-owned executable Git askpass program |
+| `AUDIT_MCP_ENTERPRISE_CA_DIR` | `/etc/aila/ca` in the image | Read-only directory of `.pem`/`.crt` trust anchors imported at startup |
+| `AUDIT_MCP_GIT_CA_FILE` | system CA bundle | Explicit Git/HTTP CA bundle; entrypoint persists it in Git config |
 
 ## Architecture
 
