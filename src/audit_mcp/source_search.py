@@ -12,7 +12,10 @@ that can reach 1,048,576).
 """
 from __future__ import annotations
 
+import ast
 import logging
+import math
+import operator
 import os
 import re
 from dataclasses import dataclass
@@ -27,6 +30,72 @@ __all__ = [
 _log = logging.getLogger(__name__)
 
 _C_EXTS = frozenset({".c", ".cc", ".cpp", ".h", ".hpp", ".cxx", ".mm"})
+
+_MAX_CONSTANT_EXPR_CHARS = 256
+_MAX_CONSTANT_AST_NODES = 128
+_MAX_CONSTANT_AST_DEPTH = 32
+_MAX_CONSTANT_EXPONENT = 1024
+_MAX_CONSTANT_SHIFT = 4096
+_MAX_CONSTANT_INT_BITS = 4096
+
+_CONSTANT_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+    ast.Invert: operator.invert,
+}
+_CONSTANT_BINARY_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+}
+
+
+def _bounded_constant_value(value: Any) -> int | float | None:
+    """Accept only finite int/float results and bounded-size integers."""
+    if type(value) not in (int, float):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, int) and value.bit_length() > _MAX_CONSTANT_INT_BITS:
+        return None
+    return value
+
+
+def _evaluate_constant_node(node: ast.AST, depth: int = 0) -> int | float | None:
+    if depth > _MAX_CONSTANT_AST_DEPTH:
+        return None
+
+    if isinstance(node, ast.Constant):
+        return _bounded_constant_value(node.value)
+
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _CONSTANT_UNARY_OPS:
+        operand = _evaluate_constant_node(node.operand, depth + 1)
+        if operand is None:
+            return None
+        return _bounded_constant_value(_CONSTANT_UNARY_OPS[type(node.op)](operand))
+
+    if isinstance(node, ast.BinOp) and type(node.op) in _CONSTANT_BINARY_OPS:
+        left = _evaluate_constant_node(node.left, depth + 1)
+        right = _evaluate_constant_node(node.right, depth + 1)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Pow) and not -_MAX_CONSTANT_EXPONENT <= right <= _MAX_CONSTANT_EXPONENT:
+            return None
+        if isinstance(node.op, (ast.LShift, ast.RShift)):
+            if type(left) is not int or type(right) is not int or not 0 <= right <= _MAX_CONSTANT_SHIFT:
+                return None
+        return _bounded_constant_value(_CONSTANT_BINARY_OPS[type(node.op)](left, right))
+
+    return None
 
 
 @dataclass(slots=True)
@@ -122,11 +191,17 @@ class SourceSearcher:
 
     @staticmethod
     def _eval_constant(expr: str) -> int | float | None:
-        cleaned = expr.replace("'", "").strip()
-        cleaned = re.sub(r'[uUlLfF]+$', '', cleaned)
+        if len(expr) > _MAX_CONSTANT_EXPR_CHARS:
+            return None
+        cleaned = re.sub(r"(?<=[0-9A-Fa-f])'(?=[0-9A-Fa-f])", "", expr).strip()
+        cleaned = re.sub(r"[uUlLfF]+$", "", cleaned)
         try:
-            return int(eval(cleaned, {"__builtins__": {}}, {}))  # noqa: S307
-        except (ValueError, TypeError, SyntaxError, NameError, ZeroDivisionError):
+            tree = ast.parse(cleaned, mode="eval")
+            if sum(1 for _ in ast.walk(tree)) > _MAX_CONSTANT_AST_NODES:
+                return None
+            value = _evaluate_constant_node(tree.body)
+            return None if value is None else int(value)
+        except (ValueError, TypeError, SyntaxError, ZeroDivisionError, OverflowError, RecursionError):
             return None
 
     def _attach_context(
