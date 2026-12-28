@@ -1,0 +1,24 @@
+services:
+  audit-mcp:
+    build:
+      context: ../..
+    image: ${AUDIT_MCP_IMAGE:-aila/audit-mcp:local}
+    environment:
+      AUDIT_MCP_CLONE_DIR: /data/vr-sources/git-clones
+      AUDIT_MCP_ENTERPRISE_CA_DIR: /etc/aila/ca
+      AUDIT_MCP_GIT_CREDENTIAL_FILE: ${AUDIT_MCP_GIT_CREDENTIAL_FILE:-}
+      AUDIT_MCP_GIT_ASKPASS: ${AUDIT_MCP_GIT_ASKPASS:-}
+    volumes:
+      # The API and VR worker MUST mount this same named volume at this same
+      # absolute path. Archive paths and Git clone results are portable only
+      # when all three containers see /data/vr-sources.
+      - vr_source_staging:/data/vr-sources
+      - ${AILA_ENTERPRISE_CA_HOST_DIR:-./certs}:/etc/aila/ca:ro
+    ports:
+      - "${AUDIT_MCP_BIND_ADDRESS:-127.0.0.1}:18822:18822"
+    restart: unless-stopped
+
+volumes:
+  vr_source_staging:
+    name: vr_source_staging
+    external: true
