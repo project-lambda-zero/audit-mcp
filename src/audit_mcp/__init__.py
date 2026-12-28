@@ -1,7 +1,7 @@
 """Trailmark MCP — code graph server wrapping Trail of Bits Trailmark."""
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Apply vendor monkey-patches at import time. See _vendor_patches for
 # the rationale per patch. Kept as a separate module so the patch list
