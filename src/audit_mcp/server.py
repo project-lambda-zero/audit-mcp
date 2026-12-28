@@ -1473,6 +1473,43 @@ def fuzz_generators(
         return {"status": "error", "error": "No browser available"}
     result = fuzzer.fuzz(iterations=iterations, timeout_per_test=timeout_per_test)
     return result.to_dict()
+# semble.search fuses semantic + BM25 rankings via Reciprocal Rank Fusion
+# with K = 60 (see ``semble/search.py::_rrf_scores``). Each subscore is
+# ``1 / (K + rank)``, giving a natural peak of ``1/61 ≈ 0.0164`` for a
+# chunk that ranks #1 in both indexes, and decaying to ~0.005 by rank 100.
+# Post-rerank boost multipliers (definition_boost = 3.0×, stem, file
+# coherence) can push the raw value above ``1/61``; path-penalty
+# multipliers (0.3× / 0.5× / 0.7×) can pull it below. The end result is
+# that the ``score`` field ``semble.search`` returns lives in the roughly
+# ``[0.005, 0.02]`` range — topically correct but uninterpretable for
+# any downstream consumer that reasons about "how good is this hit".
+#
+# Multiplying by ``K + 1 = 61`` remaps the natural RRF range onto a
+# ``[~0.3, ~1.0]`` scale (clamped at 1.0 for boosted rows). The mapping
+# is a positive scalar multiply, so semble's ranking is preserved
+# byte-for-byte. This lives here rather than upstream because RRF-fused
+# scores are legitimate in an IR context; the remap is an MCP-layer
+# ergonomic decision, not a semble bug.
+_SEMBLE_RRF_K = 60
+_SEMBLE_SCORE_SCALE = float(_SEMBLE_RRF_K + 1)  # 61.0
+
+
+def _normalize_rrf_score(raw: float) -> float:
+    """Remap semble's RRF-fused score onto a ``[0.0, 1.0]`` agent-facing scale.
+
+    Monotonic in ``raw`` — preserves semble's ranking exactly. Returned
+    alongside the raw value as ``raw_rrf_score`` so callers that need the
+    original signal (e.g. cross-query comparison, threshold calibration)
+    keep access to it.
+    """
+    scaled = raw * _SEMBLE_SCORE_SCALE
+    if scaled > 1.0:
+        return 1.0
+    if scaled < 0.0:
+        return 0.0
+    return scaled
+
+
 @mcp.tool()
 def semantic_search(
     index_id: str,
@@ -1560,13 +1597,15 @@ def semantic_search(
     chunks = []
     for r in results:
         c = r.chunk
+        raw_score = float(r.score)
         chunks.append({
             "file_path": c.file_path,
             "start_line": c.start_line,
             "end_line": c.end_line,
             "language": c.language,
             "content": c.content,
-            "score": float(r.score),
+            "score": _normalize_rrf_score(raw_score),
+            "raw_rrf_score": raw_score,
         })
     return {
         "status": "ready",
